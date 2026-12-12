@@ -1,13 +1,16 @@
 // Galaxy presence server - lets Galaxy Client users see the Galaxy logo on each
 // other's nametags. No database, no dependencies: Node.js 18+ only.
 //
-//   POST /v1/auth       {username, serverId}          -> {token, uuid}
-//   POST /v1/heartbeat  {token, plus}                 -> {ok}
-//   POST /v1/online     {token, plus, uuids:[...]}    -> {online:[...], plus:[...]}
+//   POST /v1/auth          {username, serverId}       -> {token, uuid}   (premium, Mojang-verified)
+//   POST /v1/auth-offline  {username}                 -> {token, uuid}   (cracked / non-premium accounts)
+//   POST /v1/heartbeat     {token, plus}              -> {ok}
+//   POST /v1/online        {token, plus, uuids:[...], names:[...]}
+//                          -> {online:[uuids], plus:[uuids], onlineNames:[names], plusNames:[names]}
 //   GET  /              health check                  -> {ok, online}
 //
-// Sign-in is verified with Mojang (the same joinServer/hasJoined check every
-// online-mode Minecraft server does), so nobody can pretend to be another player.
+// Premium sign-ins are verified with Mojang (the same joinServer/hasJoined check
+// every online-mode Minecraft server does). Cracked accounts can't be verified, so
+// they sign in by name only and can only ever claim that name's offline UUID.
 // Everything is kept in memory: if the server restarts, clients just sign in again.
 
 'use strict';
@@ -21,8 +24,9 @@ const MAX_BODY = 64 * 1024;
 const MAX_LOOKUP = 500;
 const TEST_MODE = process.env.INSECURE_TEST_MODE === '1'; // local testing only, never on a real host
 
-const sessions = new Map(); // token -> {uuid, offline, name, plus, lastSeen}
+const sessions = new Map(); // token -> {uuid, offline, name, plus, verified, lastSeen}
 const byUuid = new Map();   // dashed uuid (premium or offline) -> token
+const byName = new Map();   // lower-case name -> token
 
 function dashed(hex) {
   const h = String(hex).replace(/-/g, '').toLowerCase();
@@ -84,6 +88,31 @@ function session(token) {
   return s;
 }
 
+function register(uuid, name, verified) {
+  const offline = offlineUuid(name);
+  for (const key of [uuid, offline]) {
+    const old = byUuid.get(key);
+    if (old) dropSession(old);
+  }
+  const oldN = byName.get(name.toLowerCase());
+  if (oldN) dropSession(oldN);
+  const token = crypto.randomBytes(24).toString('base64url');
+  sessions.set(token, { uuid, offline, name, plus: false, verified, lastSeen: Date.now() });
+  byUuid.set(uuid, token);
+  byUuid.set(offline, token);
+  byName.set(name.toLowerCase(), token);
+  return { token, uuid };
+}
+
+function dropSession(t) {
+  const s = sessions.get(t);
+  if (!s) return;
+  sessions.delete(t);
+  if (byUuid.get(s.uuid) === t) byUuid.delete(s.uuid);
+  if (byUuid.get(s.offline) === t) byUuid.delete(s.offline);
+  if (byName.get(s.name.toLowerCase()) === t) byName.delete(s.name.toLowerCase());
+}
+
 function isOnline(token) {
   const s = token && sessions.get(token);
   return !!s && Date.now() - s.lastSeen < ONLINE_WINDOW_MS;
@@ -129,14 +158,19 @@ async function handle(req, res) {
     if (!uuid) return send(res, 403, { error: 'not verified' });
 
     const name = profile.name || username;
-    const offline = offlineUuid(name);
-    const old = byUuid.get(uuid);
-    if (old) sessions.delete(old);
-    const token = crypto.randomBytes(24).toString('base64url');
-    sessions.set(token, { uuid, offline, name, plus: false, lastSeen: Date.now() });
-    byUuid.set(uuid, token);
-    byUuid.set(offline, token);
-    return send(res, 200, { token, uuid });
+    return send(res, 200, register(uuid, name, true));
+  }
+
+  if (url.pathname === '/v1/auth-offline') {
+    if (limited('auth:' + ip, 20, 60000)) return send(res, 429, { error: 'slow down' });
+    const username = typeof body.username === 'string' ? body.username : '';
+    if (!/^[A-Za-z0-9_.]{1,16}$/.test(username)) return send(res, 400, { error: 'bad request' });
+    const offline = offlineUuid(username);
+    // never let a cracked sign-in replace a verified premium session of the same name
+    const cur = byName.get(username.toLowerCase());
+    const curS = cur && sessions.get(cur);
+    if (curS && curS.verified && isOnline(cur)) return send(res, 409, { error: 'name in use by a verified player' });
+    return send(res, 200, register(offline, username, false));
   }
 
   const s = session(body.token);
@@ -158,7 +192,16 @@ async function handle(req, res) {
       online.push(id);
       if (sessions.get(t).plus) plus.push(id);
     }
-    return send(res, 200, { online, plus });
+    const names = Array.isArray(body.names) ? body.names.slice(0, MAX_LOOKUP) : [];
+    const onlineNames = []; const plusNames = [];
+    for (const raw of names) {
+      if (typeof raw !== 'string' || raw.length > 32) continue;
+      const t = byName.get(raw.toLowerCase());
+      if (!isOnline(t)) continue;
+      onlineNames.push(raw);
+      if (sessions.get(t).plus) plusNames.push(raw);
+    }
+    return send(res, 200, { online, plus, onlineNames, plusNames });
   }
 
   return send(res, 404, { error: 'not found' });
@@ -168,11 +211,7 @@ async function handle(req, res) {
 setInterval(() => {
   const now = Date.now();
   for (const [t, s] of sessions) {
-    if (now - s.lastSeen > TOKEN_IDLE_MS) {
-      sessions.delete(t);
-      if (byUuid.get(s.uuid) === t) byUuid.delete(s.uuid);
-      if (byUuid.get(s.offline) === t) byUuid.delete(s.offline);
-    }
+    if (now - s.lastSeen > TOKEN_IDLE_MS) dropSession(t);
   }
   for (const [k, b] of buckets) if (now - b.start > 120000) buckets.delete(k);
 }, 60000).unref();
